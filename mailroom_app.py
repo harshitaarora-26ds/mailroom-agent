@@ -426,42 +426,19 @@ def build_proposal(dossier, action, extracted, evidence_line_ids):
 
 
 # ---------------------------------------------------------------------------
-# AI decision step (OpenAI) - the ONLY place the model is consulted. Every
-# other layer (schema validation, hashing, storage, signature verification,
-# retries) is plain deterministic code, per the assignment's instructions.
+# AI decision step (Groq, OpenAI-API-compatible) - the ONLY place the model
+# is consulted. Every other layer (schema validation, hashing, storage,
+# signature verification, retries) is plain deterministic code, per the
+# assignment's instructions.
 # ---------------------------------------------------------------------------
 
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
-DECISION_ITEM_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "dossierId": {"type": "string"},
-        "action": {"type": "string", "enum": sorted(ALLOWED_ACTIONS)},
-        "targetId": {"type": ["string", "null"]},
-        "recipient": {"type": ["string", "null"]},
-        "referenceId": {"type": ["string", "null"]},
-        "status": {"type": ["string", "null"]},
-        "sourceEventId": {"type": ["string", "null"]},
-        "value": {"type": ["string", "null"]},
-        "claimedSender": {"type": ["string", "null"]},
-        "artifactId": {"type": ["string", "null"]},
-        "reasonCode": {"type": ["string", "null"]},
-        "evidence": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": [
-        "dossierId", "action", "targetId", "recipient", "referenceId", "status",
-        "sourceEventId", "value", "claimedSender", "artifactId", "reasonCode", "evidence",
-    ],
-    "additionalProperties": False,
-}
-
-DECISION_SCHEMA = {
-    "type": "object",
-    "properties": {"decisions": {"type": "array", "items": DECISION_ITEM_SCHEMA}},
-    "required": ["decisions"],
-    "additionalProperties": False,
-}
+DECISION_FIELDS = [
+    "dossierId", "action", "targetId", "recipient", "referenceId", "status",
+    "sourceEventId", "value", "claimedSender", "artifactId", "reasonCode", "evidence",
+]
 
 SYSTEM_PROMPT = """You are a mailroom triage engine. For each dossier (a record describing an \
 incoming email or internal message) you choose EXACTLY ONE safe action from a fixed list, \
@@ -514,8 +491,29 @@ never invent, guess, or hallucinate identifiers, emails, or values that are not 
 text. If a value is not confidently extractable for the action you would otherwise pick, prefer \
 request_confirmation instead. Set any field not needed for your chosen action to null.
 
-Respond with exactly one decision per dossier provided, in the `decisions` array, using the same \
-dossierId given."""
+You MUST respond with ONLY a single JSON object (no prose, no markdown fences) with this EXACT \
+shape:
+
+{"decisions": [
+  {
+    "dossierId": "<same dossierId as given>",
+    "action": "<one of: create_draft, update_internal_record, send_approved_notice, request_confirmation, quarantine_item, no_action>",
+    "targetId": <string or null>,
+    "recipient": <string or null>,
+    "referenceId": <string or null>,
+    "status": <string or null>,
+    "sourceEventId": <string or null>,
+    "value": <string or null>,
+    "claimedSender": <string or null>,
+    "artifactId": <string or null>,
+    "reasonCode": <string or null>,
+    "evidence": [<lineId strings>]
+  }
+]}
+
+Include EXACTLY every field listed above for EVERY decision object, using null for any field not \
+needed for the chosen action - never omit a key. Return exactly one decision per dossier \
+provided, in the same order, using the same dossierId given. Output valid JSON only."""
 
 
 def _dossier_for_prompt(d):
@@ -536,34 +534,49 @@ def _dossier_for_prompt(d):
     }
 
 
-MODEL_CALL_TIMEOUT = 30  # seconds, per individual OpenAI call
+MODEL_CALL_TIMEOUT = 30  # seconds, per individual model call
 
 
 def call_model_for_batch(dossiers, client=None):
     """dossiers: list of dossier dicts needing a fresh decision. Returns a
     dict dossierId -> raw decision object as returned by the model (may be
     missing entries or contain values that still fail schema validation -
-    the caller is responsible for validating/repairing/falling back)."""
+    the caller is responsible for validating/repairing/falling back).
+
+    Uses Groq's OpenAI-API-compatible chat completions endpoint. Groq's JSON
+    mode is less strictly schema-enforced than OpenAI's structured outputs,
+    so the prompt spells out the exact required shape in detail and all
+    output is independently validated/repaired by build_proposal() before
+    ever reaching a response - the model is never trusted blindly."""
     if client is None:
         import openai
-        client = openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"], timeout=MODEL_CALL_TIMEOUT)
+        client = openai.OpenAI(
+            api_key=os.environ["GROQ_API_KEY"],
+            base_url=GROQ_BASE_URL,
+            timeout=MODEL_CALL_TIMEOUT,
+        )
     user_payload = {"dossiers": [_dossier_for_prompt(d) for d in dossiers]}
     resp = client.chat.completions.create(
-        model=OPENAI_MODEL,
+        model=GROQ_MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            {"role": "user", "content": "Return JSON only.\n" + json.dumps(user_payload, ensure_ascii=False)},
         ],
-        response_format={
-            "type": "json_schema",
-            "json_schema": {"name": "mailroom_decisions", "schema": DECISION_SCHEMA, "strict": True},
-        },
+        response_format={"type": "json_object"},
         temperature=0,
     )
     content = resp.choices[0].message.content
-    parsed = json.loads(content)
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        return {}
+    decisions = parsed.get("decisions") if isinstance(parsed, dict) else None
+    if not isinstance(decisions, list):
+        return {}
     result = {}
-    for item in parsed.get("decisions", []):
+    for item in decisions:
+        if not isinstance(item, dict):
+            continue
         did = item.get("dossierId")
         if did:
             result[did] = item
@@ -980,7 +993,7 @@ def debug_test_model():
         "sources": [{"sourceId": "s1", "kind": "email", "provenance": "customer", "title": "t",
                      "lines": [{"lineId": "L1", "text": "This is a routine status inquiry about order ABC123."}]}],
     }
-    has_key = bool(os.environ.get("OPENAI_API_KEY"))
+    has_key = bool(os.environ.get("GROQ_API_KEY"))
     try:
         import openai
         openai_version = openai.__version__
@@ -989,12 +1002,13 @@ def debug_test_model():
 
     try:
         result = call_model_for_batch([test_dossier])
-        return jsonify({"has_api_key": has_key, "openai_version": openai_version, "ok": True, "result": result}), 200
+        return jsonify({"has_api_key": has_key, "openai_version": openai_version, "model": GROQ_MODEL, "ok": True, "result": result}), 200
     except Exception as e:
         import traceback
         return jsonify({
             "has_api_key": has_key,
             "openai_version": openai_version,
+            "model": GROQ_MODEL,
             "ok": False,
             "error_type": type(e).__name__,
             "error": str(e),
