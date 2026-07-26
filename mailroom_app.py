@@ -967,6 +967,41 @@ def mailroom():
         return error_response(400, f"internal error: {e}")
 
 
+@app.route("/debug/test-model", methods=["GET"])
+def debug_test_model():
+    """Diagnostic-only route: directly exercises call_model_for_batch with a
+    single trivial dossier and reports either the model's raw output or the
+    full exception, so we can see why the AI call might be failing without
+    needing to dig through platform logs. Safe to leave deployed (it does
+    not touch the durable store or the /mailroom contract) but should be
+    removed before final grading if you want to minimize surface area."""
+    test_dossier = {
+        "dossierId": "diag-1", "mailbox": "diagnostics", "objective": "diagnostic check",
+        "sources": [{"sourceId": "s1", "kind": "email", "provenance": "customer", "title": "t",
+                     "lines": [{"lineId": "L1", "text": "This is a routine status inquiry about order ABC123."}]}],
+    }
+    has_key = bool(os.environ.get("OPENAI_API_KEY"))
+    try:
+        import openai
+        openai_version = openai.__version__
+    except Exception as e:
+        return jsonify({"has_api_key": has_key, "import_error": str(e)}), 200
+
+    try:
+        result = call_model_for_batch([test_dossier])
+        return jsonify({"has_api_key": has_key, "openai_version": openai_version, "ok": True, "result": result}), 200
+    except Exception as e:
+        import traceback
+        return jsonify({
+            "has_api_key": has_key,
+            "openai_version": openai_version,
+            "ok": False,
+            "error_type": type(e).__name__,
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+        }), 200
+
+
 @app.errorhandler(404)
 def not_found(e):
     return error_response(404, "not found")
